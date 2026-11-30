@@ -12,9 +12,20 @@
 name: 返却日の通知
 
 on:
+  # GitHub の定期実行は混んでいると数時間遅れる（実績: 7:45 の予定が 11〜15 時台に動いた）。
+  # そこで夜中から昼にかけて何度か起動し、スクリプト（--scheduled）が
+  #   - 日本時間 6〜21 時の外なら何もせずに終わる
+  #   - 各グループには 1 日 1 回だけ送る（先に送った起動があれば読み飛ばす）
+  # ようにしている。遅れが無ければ 6:07 の起動で、遅れても 6 時以降の最初の起動で届く。
+  # （時刻は UTC。日本時間 = UTC + 9 時間。毎時 0 分は混むので 7 分・37 分にしている）
   schedule:
-    # UTC 22:45 = 日本時間 7:45。実行の遅れを見込んで「8 時ごろ」に届く想定
-    - cron: '45 22 * * *'
+    - cron: '7 15 * * *'   # 日本時間 0:07
+    - cron: '7 17 * * *'   # 日本時間 2:07
+    - cron: '7 19 * * *'   # 日本時間 4:07
+    - cron: '7 21 * * *'   # 日本時間 6:07
+    - cron: '37 22 * * *'  # 日本時間 7:37
+    - cron: '7 1 * * *'    # 日本時間 10:07（ここまでに送れていなければ）
+    - cron: '7 4 * * *'    # 日本時間 13:07（同上）
   workflow_dispatch:
     inputs:
       dry_run:
@@ -35,18 +46,34 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      # 定期実行で日本時間 6〜21 時の外なら、依存パッケージを入れる前に終わる（無料枠の時間の節約）
+      - name: 時刻の確認
+        id: window
+        run: |
+          hour=$(TZ=Asia/Tokyo date +%H)
+          if [ "${{ github.event_name }}" = "schedule" ] && { [ "$((10#$hour))" -lt 6 ] || [ "$((10#$hour))" -ge 21 ]; }; then
+            echo "日本時間 ${hour} 時のため送りません（6〜21 時の間に送ります）"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
 
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+        if: steps.window.outputs.skip != 'true'
+
+      - uses: actions/setup-node@v5
+        if: steps.window.outputs.skip != 'true'
         with:
           node-version: 22
           cache: npm
 
       - name: 依存パッケージのインストール
+        if: steps.window.outputs.skip != 'true'
         run: npm ci --no-audit --no-fund
 
       # app.config.json の設定を読み込む（同じ名前の Variables があればそちらを優先）
       - name: 設定の読み込み
+        if: steps.window.outputs.skip != 'true'
         env:
           NOTIFY_GROUP_IDS: ${{ vars.NOTIFY_GROUP_IDS }}
           VAPID_PUBLIC_KEY: ${{ vars.VAPID_PUBLIC_KEY }}
@@ -55,19 +82,21 @@ jobs:
         run: npx tsx scripts/appConfig.ts
 
       - name: 通知を送信
+        if: steps.window.outputs.skip != 'true'
         env:
           # スクリプトが読む環境変数の名前は FIREBASE_SERVICE_ACCOUNT のまま（中身は通知専用の鍵）
           FIREBASE_SERVICE_ACCOUNT: ${{ secrets.NOTIFY_SERVICE_ACCOUNT }}
           VAPID_PRIVATE_KEY: ${{ secrets.VAPID_PRIVATE_KEY }}
           # 定期実行では inputs が空なので false になる
           DRY_RUN: ${{ inputs.dry_run && 'true' || 'false' }}
+          # 定期実行だけ 1 日 1 回にまとめる（手動実行は時間帯・送信済みに関係なく送る）
+          SCHEDULED: ${{ github.event_name == 'schedule' && 'true' || 'false' }}
         run: |
           if [ -z "$FIREBASE_SERVICE_ACCOUNT" ]; then
             echo "::error::Secrets の NOTIFY_SERVICE_ACCOUNT が未登録です。docs/setup.md 手順 5・6 の通知専用の鍵（notify-bot）を登録してください（デプロイ用の鍵は使いません）。"
             exit 1
           fi
-          if [ "$DRY_RUN" = "true" ]; then
-            npx tsx scripts/notify/index.ts --dry-run
-          else
-            npx tsx scripts/notify/index.ts
-          fi
+          args=""
+          if [ "$DRY_RUN" = "true" ]; then args="--dry-run"; fi
+          if [ "$SCHEDULED" = "true" ]; then args="$args --scheduled"; fi
+          npx tsx scripts/notify/index.ts $args

@@ -1,7 +1,12 @@
 /**
- * 毎朝の返却日通知（GitHub Actions から日本時間 7:45 ごろに実行）。
+ * 毎朝の返却日通知（GitHub Actions の定期実行から呼ばれる）。
  *
- *   npx tsx scripts/notify/index.ts [--dry-run] [--today YYYY-MM-DD]
+ *   npx tsx scripts/notify/index.ts [--dry-run] [--scheduled] [--today YYYY-MM-DD]
+ *
+ * GitHub の定期実行は数時間遅れることがあるので、ワークフローは夜中から朝にかけて何度か起動する。
+ * --scheduled のときは、日本時間 6〜21 時の外なら何もせずに終わり、各グループには 1 日 1 回だけ送る
+ * （送ったら groups/{gid}/notifyLog/{日付} に記録し、同じ日の後の起動では読み飛ばす）。
+ * 送信に失敗したグループは記録しないので、同じ日の後の起動でもう一度試す。
  *
  * NOTIFY_GROUP_IDS のグループ（未設定なら全グループ）の貸出中の本を調べ、延滞・明日返却・3日後に返却の本があれば、
  * そのグループのメンバーの端末に Web Push を 1 通ずつ送る。
@@ -23,12 +28,14 @@ import {
 import {
   closeFirestore,
   deleteSubscription,
+  hasNotified,
   listGroupIds,
+  markNotified,
   loadGroupData,
   openFirestore,
   type AdminContext,
 } from './firestore';
-import { buildGroupNotification, buildPushPayload, tokyoToday } from './messages';
+import { SEND_WINDOW, buildGroupNotification, buildPushPayload, isInSendWindow, tokyoHour, tokyoToday } from './messages';
 import { configureVapid, describeSubscription, mapWithConcurrency, sendPush } from './send';
 import { MAX_SUBSCRIPTIONS_PER_GROUP, selectTargets } from './subscription';
 import type { DateString } from '../../src/types';
@@ -92,14 +99,27 @@ function forLog(text: string, max = 50): string {
   return oneLine.length > max ? `${oneLine.slice(0, max)}…` : oneLine;
 }
 
-async function processGroup(ctx: AdminContext, groupId: string, settings: RunSettings, stats: Stats): Promise<void> {
+/** 1 グループの処理の結果（定期実行で「今日は済み」と記録してよいか） */
+type GroupOutcome = { finished: boolean; failed: number; sent: number };
+
+async function processGroup(ctx: AdminContext, groupId: string, settings: RunSettings, stats: Stats): Promise<GroupOutcome> {
   const label = `[${groupId}]`;
+  const groupResult: GroupOutcome = { finished: false, failed: 0, sent: 0 };
+  const fail = () => {
+    stats.failed++;
+    groupResult.failed++;
+  };
+  if (settings.options.scheduled && !settings.options.dryRun && (await hasNotified(ctx.db, groupId, settings.today))) {
+    console.log(`${label} ${settings.today} の通知は処理済みです（同じ日の先の起動で送りました）`);
+    return groupResult;
+  }
   const data = await loadGroupData(ctx.db, groupId);
   if (!data.exists) {
-    stats.failed++;
-    console.error(`${label} グループが見つかりません（NOTIFY_GROUP_IDS のグループ ID を確認してください）`);
-    return;
+    fail();
+    console.error(`${label} グループが見つかりません（app.config.json の notifyGroupIds を確認してください）`);
+    return groupResult;
   }
+  groupResult.finished = true;
   console.log(`${label} グループ「${data.groupName ? forLog(data.groupName) : '（名前なし）'}」`);
   if (data.skippedDocs > 0) {
     console.warn(`${label} 形式が正しくないドキュメントを ${data.skippedDocs} 件読み飛ばしました`);
@@ -114,7 +134,7 @@ async function processGroup(ctx: AdminContext, groupId: string, settings: RunSet
   const notification = buildGroupNotification(data.loans, data.locationsById, settings.today);
   if (!notification) {
     console.log(`${label} 通知対象なし（貸出中 ${data.loans.length} 冊）`);
-    return;
+    return groupResult;
   }
   stats.notifiedGroups++;
   console.log(`${label} 通知内容:\n${indent(notification.body)}`);
@@ -128,13 +148,13 @@ async function processGroup(ctx: AdminContext, groupId: string, settings: RunSet
   }
   if (targets.length === 0) {
     console.log(`${label} 通知を受け取る端末が登録されていません`);
-    return;
+    return groupResult;
   }
 
   if (settings.options.dryRun) {
     console.log(`${label} 送信予定 ${targets.length} 件（dry-run のため送信しません）`);
     for (const sub of targets) console.log(`    - ${describeSubscription(sub)}`);
-    return;
+    return groupResult;
   }
 
   const payload = buildPushPayload(notification, settings.appUrl);
@@ -147,6 +167,7 @@ async function processGroup(ctx: AdminContext, groupId: string, settings: RunSet
     switch (outcome.kind) {
       case 'sent':
         stats.sent++;
+        groupResult.sent++;
         console.log(`${label} 送信しました: ${who}`);
         break;
       case 'gone':
@@ -155,23 +176,24 @@ async function processGroup(ctx: AdminContext, groupId: string, settings: RunSet
           stats.removed++;
           console.log(`${label} 無効な購読を削除しました（HTTP ${outcome.statusCode}）: ${who}`);
         } catch (e) {
-          stats.failed++;
+          fail();
           console.error(`${label} 無効な購読の削除に失敗しました: ${who}: ${errorMessage(e)}`);
         }
         break;
       case 'failed':
-        stats.failed++;
+        fail();
         console.error(`${label} 送信に失敗しました: ${who}: ${outcome.message}`);
         break;
     }
   }
+  return groupResult;
 }
 
 /** NOTIFY_GROUP_IDS が未設定のときの警告（GitHub Actions では実行結果の画面にも出す） */
 function warnNoAllowlist(): void {
   const message =
     'NOTIFY_GROUP_IDS が設定されていないため、すべてのグループを処理します。家族以外の人が作ったグループにも送信するので、' +
-    'GitHub の Variables に NOTIFY_GROUP_IDS（ログの [ ] 内のグループ ID）を登録してください（docs/setup.md 手順 7）。';
+    'app.config.json の notifyGroupIds に家族のグループ ID（ログの [ ] 内）を登録してください（docs/setup.md 手順 9）。';
   if (process.env.GITHUB_ACTIONS === 'true') console.log(`::warning::${message}`);
   else console.warn(`警告: ${message}`);
 }
@@ -186,6 +208,16 @@ async function main(): Promise<number> {
       return 1;
     }
     throw e;
+  }
+
+  if (settings.options.scheduled && !settings.options.dryRun) {
+    const hour = tokyoHour();
+    if (!isInSendWindow(hour)) {
+      console.log(
+        `日本時間 ${hour} 時のため送りません（定期実行では ${SEND_WINDOW.startHour}〜${SEND_WINDOW.endHour} 時の間に送ります）`,
+      );
+      return 0;
+    }
   }
 
   const mode = settings.options.dryRun ? '（dry-run: 送信・削除はしません）' : '';
@@ -218,7 +250,15 @@ async function main(): Promise<number> {
     stats.groups = groupIds.length;
     await mapWithConcurrency(groupIds, GROUP_CONCURRENCY, async (groupId) => {
       try {
-        await processGroup(ctx, groupId, settings, stats);
+        const result = await processGroup(ctx, groupId, settings, stats);
+        // 定期実行では、最後まで処理できて失敗の無かったグループだけ「今日は済み」と記録する
+        if (settings.options.scheduled && !settings.options.dryRun && result.finished && result.failed === 0) {
+          try {
+            await markNotified(ctx.db, groupId, settings.today, { sent: result.sent });
+          } catch (e) {
+            console.warn(`[${groupId}] 通知の記録に失敗しました（後の起動でもう一度送ることがあります）: ${errorMessage(e)}`);
+          }
+        }
       } catch (e) {
         stats.failed++;
         console.error(`[${groupId}] 処理に失敗しました: ${errorMessage(e)}`);

@@ -71,6 +71,21 @@ const tokyoDateFormat = new Intl.DateTimeFormat('en-US', {
   day: '2-digit',
 });
 
+const tokyoHourFormat = new Intl.DateTimeFormat('en-US', { timeZone: NOTIFY_TIME_ZONE, hour: '2-digit', hourCycle: 'h23' });
+
+/** 日本時間の時（0〜23） */
+export function tokyoHour(now: Date = new Date()): number {
+  const h = Number(tokyoHourFormat.formatToParts(now).find((p) => p.type === 'hour')?.value);
+  return Number.isFinite(h) ? h % 24 : 0;
+}
+
+/** 定期実行で送ってよい時間帯（日本時間 6 時〜21 時前）。夜中や深夜には送らない */
+export const SEND_WINDOW = { startHour: 6, endHour: 21 } as const;
+
+export function isInSendWindow(hour: number): boolean {
+  return hour >= SEND_WINDOW.startHour && hour < SEND_WINDOW.endHour;
+}
+
 /** 日本時間の今日（'YYYY-MM-DD'）。実行環境のタイムゾーン（GitHub Actions は UTC）に依存しない */
 export function tokyoToday(now: Date = new Date()): DateString {
   const parts = tokyoDateFormat.formatToParts(now);

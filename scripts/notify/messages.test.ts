@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
+  isInSendWindow,
+  tokyoHour,
   MAX_BODY_LENGTH,
   buildGroupNotification,
   buildPushPayload,
@@ -272,5 +274,21 @@ describe('通知の大きさ（Apple の Web Push は暗号化後 4KB まで）'
   it('場所の名前の改行は空白にする（本文の行を崩さない）', () => {
     const locs = new Map<string, NotifyLocation>([['x', { name: '中央\n図書館' }]]);
     expect(buildGroupNotification([loan('2026-11-09', 'x')], locs, TODAY)?.body).toBe('明日返却：中央 図書館 1冊');
+  });
+});
+
+describe('tokyoHour / isInSendWindow', () => {
+  it('UTC から日本時間の時を求める', () => {
+    expect(tokyoHour(new Date('2026-11-29T22:45:00Z'))).toBe(7);
+    expect(tokyoHour(new Date('2026-11-29T15:00:00Z'))).toBe(0);
+    expect(tokyoHour(new Date('2026-11-29T03:17:00Z'))).toBe(12);
+  });
+
+  it('送ってよいのは 6 時から 21 時前まで', () => {
+    expect(isInSendWindow(5)).toBe(false);
+    expect(isInSendWindow(6)).toBe(true);
+    expect(isInSendWindow(20)).toBe(true);
+    expect(isInSendWindow(21)).toBe(false);
+    expect(isInSendWindow(0)).toBe(false);
   });
 });

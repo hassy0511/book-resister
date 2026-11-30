@@ -158,6 +158,26 @@ export async function loadGroupData(db: Firestore, groupId: string): Promise<Gro
   };
 }
 
+/** その日の通知の記録（groups/{gid}/notifyLog/{日付}）。クライアントのルールでは読み書きできない */
+function notifyLogRef(db: Firestore, groupId: string, date: string) {
+  return db.collection('groups').doc(groupId).collection('notifyLog').doc(date);
+}
+
+/** その日にすでに通知の処理を終えたか */
+export async function hasNotified(db: Firestore, groupId: string, date: string): Promise<boolean> {
+  return (await notifyLogRef(db, groupId, date).get()).exists;
+}
+
+/** その日の通知の処理を終えたことを記録する */
+export async function markNotified(
+  db: Firestore,
+  groupId: string,
+  date: string,
+  info: { sent: number },
+): Promise<void> {
+  await notifyLogRef(db, groupId, date).set({ ...info, at: new Date() });
+}
+
 /** 無効になった購読を削除する */
 export async function deleteSubscription(db: Firestore, groupId: string, subscriptionId: string): Promise<void> {
   await db.collection('groups').doc(groupId).collection('pushSubscriptions').doc(subscriptionId).delete();

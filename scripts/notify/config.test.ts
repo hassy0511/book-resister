@@ -19,12 +19,13 @@ const SERVICE_ACCOUNT = JSON.stringify({
 
 describe('parseArgs', () => {
   it('既定は送信する', () => {
-    expect(parseArgs([])).toEqual({ dryRun: false, today: null });
+    expect(parseArgs([])).toEqual({ dryRun: false, today: null, scheduled: false });
+    expect(parseArgs(['--scheduled']).scheduled).toBe(true);
   });
 
   it('--dry-run と --today', () => {
-    expect(parseArgs(['--dry-run', '--today', '2026-11-08'])).toEqual({ dryRun: true, today: '2026-11-08' });
-    expect(parseArgs(['--today=2026-12-31'])).toEqual({ dryRun: false, today: '2026-12-31' });
+    expect(parseArgs(['--dry-run', '--today', '2026-11-08'])).toEqual({ dryRun: true, today: '2026-11-08', scheduled: false });
+    expect(parseArgs(['--today=2026-12-31'])).toEqual({ dryRun: false, today: '2026-12-31', scheduled: false });
   });
 
   it('不正な引数は ConfigError', () => {

@@ -28,16 +28,23 @@ export interface CliOptions {
   dryRun: boolean;
   /** 「今日」を差し替える（確認用）。null なら日本時間の今日 */
   today: DateString | null;
+  /**
+   * 定期実行（GitHub Actions の schedule）。日本時間の送信時間帯（6〜21 時）の外なら何もせず終わり、
+   * 1 日に何度起動されても各グループに 1 回だけ送る（groups/{gid}/notifyLog/{日付} に記録する）。
+   */
+  scheduled: boolean;
 }
 
-export const USAGE = '使い方: npx tsx scripts/notify/index.ts [--dry-run] [--today YYYY-MM-DD]';
+export const USAGE = '使い方: npx tsx scripts/notify/index.ts [--dry-run] [--scheduled] [--today YYYY-MM-DD]';
 
 export function parseArgs(argv: readonly string[]): CliOptions {
-  const options: CliOptions = { dryRun: false, today: null };
+  const options: CliOptions = { dryRun: false, today: null, scheduled: false };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--dry-run') {
       options.dryRun = true;
+    } else if (arg === '--scheduled') {
+      options.scheduled = true;
     } else if (arg === '--today' || arg.startsWith('--today=')) {
       const value = arg === '--today' ? argv[++i] : arg.slice('--today='.length);
       if (!value || !isDateString(value)) {
